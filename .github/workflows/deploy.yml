@@ -1,0 +1,58 @@
+name: deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: deploy
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+  deploy:
+    needs: test
+    if: vars.DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Build, push and gate on scan findings
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          for svc in api web; do
+            image="$REGISTRY/shop/$svc:$GITHUB_SHA"
+            if ! aws ecr describe-images --repository-name "shop/$svc" --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
+              docker build -t "$image" "$svc"
+              docker push "$image"
+            fi
+            aws ecr wait image-scan-complete --repository-name "shop/$svc" --image-id imageTag="$GITHUB_SHA"
+            critical=$(aws ecr describe-image-scan-findings --repository-name "shop/$svc" --image-id imageTag="$GITHUB_SHA" \
+              --query 'imageScanFindings.findingSeverityCounts.CRITICAL' --output text)
+            if [ "$critical" != "None" ]; then echo "$svc has $critical critical findings"; exit 1; fi
+          done
+      - name: Deploy and roll back on failure
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          aws eks update-kubeconfig --name platform
+          kubectl -n shop create secret generic db --from-literal=password="$DB_PASSWORD" --dry-run=client -o yaml | kubectl apply -f -
+          (cd k8s && kustomize edit set image api="$REGISTRY/shop/api:$GITHUB_SHA" web="$REGISTRY/shop/web:$GITHUB_SHA")
+          kubectl apply -k k8s
+          for d in api web; do
+            if ! kubectl -n shop rollout status "deploy/$d" --timeout=180s; then
+              kubectl -n shop rollout undo deploy/api || true
+              kubectl -n shop rollout undo deploy/web || true
+              exit 1
+            fi
+          done

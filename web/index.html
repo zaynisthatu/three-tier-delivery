@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8"><title>Shop items</title>
+<h1>Items</h1>
+<form id="f"><input id="n" maxlength="100" required><button>Add</button></form>
+<ul id="l"></ul>
+<script>
+  const list = document.getElementById("l"), input = document.getElementById("n");
+  async function load() {
+    const items = await (await fetch("/api/items")).json();
+    list.replaceChildren(...items.map((i) => Object.assign(document.createElement("li"), { textContent: i.name })));
+  }
+  document.getElementById("f").onsubmit = async (e) => {
+    e.preventDefault();
+    await fetch("/api/items", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: input.value }) });
+    input.value = "";
+    load();
+  };
+  load();
+</script>

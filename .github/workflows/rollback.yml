@@ -1,0 +1,31 @@
+name: rollback
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit SHA of an image already in ECR
+        required: true
+permissions:
+  contents: read
+  id-token: write
+concurrency: deploy
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          aws eks update-kubeconfig --name platform
+          for d in api web; do
+            kubectl -n shop set image "deploy/$d" "$d=$REGISTRY/shop/$d:$SHA"
+            kubectl -n shop rollout status "deploy/$d" --timeout=180s
+          done
